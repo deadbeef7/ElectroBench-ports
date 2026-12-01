@@ -9,6 +9,7 @@
 //
 
 #include <array>
+#include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -28,6 +29,7 @@ extern bool gWindowedMode;
 #include "font_atlas.hxx" // shared HUD font data and atlas layout
 #include "jobs.hxx"      // startup CPU work on the spare cores (see Setup)
 #include "post.hxx"      // shared HDR camera (see its header for what it replaces)
+#include "frame_stats.hxx" // frame-time percentiles and the GPU timer
 
 
 #define NAME "ElectroBench - Scene 1"
@@ -35,11 +37,24 @@ extern bool gWindowedMode;
 #define HEIGHT 768
 #define BENCH_MILLISECONDS 45000 // 45 s like the original ElectroBench
 
+#ifdef ELECTROBENCH_VITA
+// 288² instead of 384², and warped (see BuildSeaMesh): the console pays for every
+// vertex twice, once here and once displaced in the vertex shader, and the outer
+// half of this patch is sub-pixel at an eye height of 7.5 m in any case.
+static const int kSeaResolution = 288;
+#else
 static const int kSeaResolution = 384;   // vertices per side of the ocean grid (2.25x the
                                          // vertex count of 256 — pushed for realism)
+#endif
 static const float kSeaSize = 4096.0f;   // world size of the ocean patch: reaches past the
 #ifndef ELECTROBENCH_VITA
-static const int kEnvMapSize = 768;      // cubemap face resolution — higher fidelity reflections
+// The reflection probe renders the raymarched sky into six faces every time it
+// refreshes, so its size is a per-frame cost, not just a quality knob: at 768²
+// the probe was several times the work of the visible frame. The sky it mirrors
+// is smooth, so 256² (linearly filtered, no mip chain) is indistinguishable in
+// the sea and costs a sixteenth as much, which also keeps the cube's render
+// target well away from the memory a 4 GB phone has to spare.
+static const int kEnvMapSize = 256;
 #endif
 static const int kNoiseSize = 256;       // fBm noise texture size
 static const int kRippleSize = 256;      // ripple gradient texture size
@@ -142,11 +157,21 @@ static double NowSeconds() {
 }
 
 // ------------------------------------------------------------ shader plumbing
-#ifdef ELECTROBENCH_VITA
+#if defined(__ANDROID__)
+void PortLog(const char *fmt, ...);  // android/jni/android_sdl.cxx
+#define SCENE1_LOG(...) PortLog(__VA_ARGS__)
+#elif defined(ELECTROBENCH_VITA)
 void VitaLog(const char *fmt, ...);
 #define SCENE1_LOG(...) VitaLog(__VA_ARGS__)
 #else
 #define SCENE1_LOG(...) ((void)0)
+#endif
+
+#if defined(__ANDROID__)
+void PortSetPhase(const char *phase);  // android/jni/android_sdl.cxx
+#define SCENE1_PHASE(p) PortSetPhase(p)
+#else
+#define SCENE1_PHASE(p) ((void)0)
 #endif
 
 struct Program {
@@ -200,6 +225,22 @@ static Program LinkProgram(const char *vsPath, const char *fsPath) {
   }
   GLuint v = CompileShader(GL_VERTEX_SHADER, vs, vsPath);
   GLuint f = CompileShader(GL_FRAGMENT_SHADER, fs, fsPath);
+  // vitaGL's glLinkProgram walks the compiled GXP program's parameter list
+  // without checking that compilation produced one. When SceShaccCg rejects a
+  // shader the GXP pointer is NULL and that walk data-aborts inside sceGxm, so
+  // check the compile result here and let the caller take its fallback.
+  GLint vertexOk = GL_FALSE, fragmentOk = GL_FALSE;
+  glGetShaderiv(v, GL_COMPILE_STATUS, &vertexOk);
+  glGetShaderiv(f, GL_COMPILE_STATUS, &fragmentOk);
+  if (!vertexOk || !fragmentOk) {
+    SCENE1_LOG("scene1: not linking %s + %s: the %s shader did not compile",
+               vsPath, fsPath, !vertexOk ? "vertex" : "fragment");
+    glDeleteShader(v);
+    glDeleteShader(f);
+    std::free(vs);
+    std::free(fs);
+    return p;
+  }
   p.handle = glCreateProgram();
   glAttachShader(p.handle, v);
   glAttachShader(p.handle, f);
@@ -367,22 +408,55 @@ struct Mesh {
 static Mesh gSeaMesh, gDomeMesh;
 static GLuint gEmptyVao = 0;
 
+// The grid is uniform everywhere but on the Vita, where it is warped: nodes
+// crowd around the stretch of water the shot is framed on and stretch out to the
+// patch's rim, where one cell covers a fraction of a pixel. That is where the
+// old uniform grid spent most of its vertices, and the warp lets the Vita draw
+// 44% fewer of them while resolving the crests near the camera several times
+// finer. Every node carries the size of its own cell, because the vertex stage
+// band-limits waves against the grid and one global cell size would throw away
+// the near detail the warp just bought.
+#ifdef ELECTROBENCH_VITA
+static const float kWarpCentreX = 52.0f, kWarpCentreZ = 6.0f;  // the dolly's own run
+#endif
 static void BuildSeaMesh() {
   const int res = kSeaResolution;
   const float size = kSeaSize;
   const int quads = res - 1;
+  std::vector<float> coords((size_t)res), cells((size_t)res);
+  for (int i = 0; i < res; i++) {
+    const float u = 2.0f * (float)i / (float)quads - 1.0f;
+#ifdef ELECTROBENCH_VITA
+    float w = std::pow(std::fabs(u), 1.7f);
+    if (u < 0.0f) w = -w;
+    coords[(size_t)i] = 0.5f * size * w;
+#else
+    coords[(size_t)i] = 0.5f * size * u;
+#endif
+  }
+  for (int i = 0; i < res; i++) {
+    const float back = std::fabs(coords[(size_t)i] -
+                                 coords[(size_t)(i > 0 ? i - 1 : i)]);
+    const float fwd = std::fabs(coords[(size_t)(i + 1 < res ? i + 1 : i)] -
+                                coords[(size_t)i]);
+    cells[(size_t)i] = back > fwd ? back : fwd;
+  }
   std::vector<float> verts;
   std::vector<unsigned int> idx;
-  verts.reserve((size_t)res * res * 4);
+  verts.reserve((size_t)res * res * 3);
   idx.reserve((size_t)quads * quads * 6);
   for (int z = 0; z < res; z++) {
     for (int x = 0; x < res; x++) {
-      float fx = ((float)x / (float)quads - 0.5f) * size;
-      float fz = ((float)z / (float)quads - 0.5f) * size;
+      float fx = coords[(size_t)x];
+      float fz = coords[(size_t)z];
+#ifdef ELECTROBENCH_VITA
+      fx += kWarpCentreX;
+      fz += kWarpCentreZ;
+#endif
       verts.push_back(fx);
       verts.push_back(fz);
-      verts.push_back(x / (float)quads); // uv
-      verts.push_back(z / (float)quads);
+      verts.push_back(cells[(size_t)x] > cells[(size_t)z] ? cells[(size_t)x]
+                                                         : cells[(size_t)z]);
     }
   }
   for (int z = 0; z < quads; z++)
@@ -392,6 +466,9 @@ static void BuildSeaMesh() {
       idx.push_back(i0 + 1); idx.push_back(i0 + res); idx.push_back(i0 + res + 1);
     }
   gSeaMesh.indexCount = (int)idx.size();
+  std::printf("scene1: sea grid %dx%d, %d vertices, %d triangles\n", res, res,
+              (int)(verts.size() / 3), gSeaMesh.indexCount / 3);
+  std::fflush(stdout);
   glGenVertexArrays(1, &gSeaMesh.vao);
   glGenBuffers(1, &gSeaMesh.vbo);
   glBindVertexArray(gSeaMesh.vao);
@@ -402,15 +479,21 @@ static void BuildSeaMesh() {
   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
   glBufferData(GL_ELEMENT_ARRAY_BUFFER, idx.size() * sizeof(unsigned int), idx.data(), GL_STATIC_DRAW);
   glEnableVertexAttribArray(0); // aXZ
-  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)0);
-  glEnableVertexAttribArray(1); // aUV
-  glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)(2 * sizeof(float)));
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void *)0);
+  glEnableVertexAttribArray(1); // aCell
+  glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void *)(2 * sizeof(float)));
   glBindVertexArray(0);
   (void)ebo; // owned by the VAO
 }
 
 static void BuildDomeMesh() {
+#ifdef ELECTROBENCH_VITA
+  // The sky behind it is raymarched per pixel; the sphere just has to cover the
+  // frame, and 48 x 24 does that with 2,300 triangles instead of 5,200.
+  const int seg = 48, rings = 24;
+#else
   const int seg = 72, rings = 36; // full sphere; enough for the sun disc
+#endif
   std::vector<float> verts;
   std::vector<unsigned int> idx;
   for (int r = 0; r <= rings; r++) {
@@ -455,6 +538,10 @@ static int gWindowWidth = WIDTH, gWindowHeight = HEIGHT;
 static Program gSeaProg, gSkyProg, gHudProg;
 static GLuint gRippleTex = 0, gNoiseTex = 0, gFoamTex = 0, gFontTex = 0;
 static GLuint gEnvCube = 0, gEnvFbo = 0, gEnvDepth = 0;
+// Whether the reflection probe's cube is actually renderable on this driver.
+// When it is not, the sea falls back to its analytic dusk sky instead of
+// sampling a texture that was never written.
+static bool gEnvCubeReady = false;
 
 static Vec3 gSunDir = {0.824f, 0.287f, 0.489f};
 
@@ -479,6 +566,8 @@ static bool gFusedDone = false;
 static bool gStandaloneScene = false;
 static int gFrame = 0, gFps = 0, gFrameAccum = 0;
 static double gFpsTimer = 0.0;
+static framestats::Stats gStats;
+static framestats::GpuTimer gGpu;
 static double gSmoothFps = 0.0;
 
 static bool gQuit = false;
@@ -569,7 +658,10 @@ static void CreateEnvResources() {
   for (int i = 0; i < 6; i++)
     glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, GL_RGBA16F, kEnvMapSize, kEnvMapSize, 0,
                  GL_RGBA, GL_FLOAT, nullptr);
-  glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+  // Linear, not mipmapped: the cube is a render target whose mip chain used to
+  // be rebuilt every frame (see DrawSkyToEnvMap), and its reflection is blurred
+  // by the water anyway.
+  glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
@@ -587,6 +679,7 @@ static void CreateEnvResources() {
   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, gEnvDepth);
 #endif
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  gEnvCubeReady = false;
 }
 
 
@@ -624,6 +717,20 @@ static void DrawSkyToEnvMap(const Mat4 &proj) {
   glDisable(GL_DEPTH_TEST);
   glDisable(GL_CULL_FACE); // the dome is seen from the inside
   glBindFramebuffer(GL_FRAMEBUFFER, gEnvFbo);
+
+  // A driver that cannot render to RGBA16F would leave every draw to this
+  // target undefined, so ask once (with a face attached) instead of assuming.
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, faces[0], gEnvCube, 0);
+  if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+    gEnvCubeReady = false;
+    SCENE1_LOG("scene1: env probe target is not renderable - sea uses the analytic sky");
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glEnable(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST);
+    return;
+  }
+  gEnvCubeReady = true;
+
   glUseProgram(gSkyProg.handle);
   glBindVertexArray(gDomeMesh.vao);
 
@@ -641,8 +748,11 @@ static void DrawSkyToEnvMap(const Mat4 &proj) {
     glUniform1f(gSkyProg.loc("uTonemap"), 0.0f);
     glDrawElements(GL_TRIANGLES, gDomeMesh.indexCount, GL_UNSIGNED_INT, nullptr);
   }
-  glBindTexture(GL_TEXTURE_CUBE_MAP, gEnvCube);
-  glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+  // Detach the probe target before touching the cube again: the last face is
+  // still attached to gEnvFbo at this point, and updating a texture that is
+  // attached to the draw framebuffer is undefined in ES 3.0 - a feedback loop
+  // that some mobile drivers fault on. No mip chain is generated either; the
+  // cube is filtered linearly (CreateEnvResources).
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   glEnable(GL_CULL_FACE);
 }
@@ -749,10 +859,59 @@ static void RenderText(float x, float y, const char *text, float scale = 2.0f) {
 static postproc::Pipeline gPost;
 static postproc::Settings gPostSettings;
 
-static void Setup() {
+// Where the scene stopped, with the GPU pools' headroom, so a spinlog from a
+// black screen says which call killed it instead of ending at vglInitExtended.
+#ifdef ELECTROBENCH_VITA
+static void LogStep(const char *step) {
+  SCENE1_LOG("scene1: %s [vitaGL free ram %u KB, vram %u KB]", step,
+             (unsigned)(vglMemFree(VGL_MEM_RAM) >> 10),
+             (unsigned)(vglMemFree(VGL_MEM_VRAM) >> 10));
+}
+#else
+static void LogStep(const char *) {}
+#endif
+
+static bool Setup() {
+  // Compile before any geometry exists: SceShaccCg compiles from the process
+  // heap, so staging vectors or uploads must not be competing with it.
+  LogStep("setup start");
+  gSeaProg = LinkProgram(resolveAssetPath("shaders/ps14/sea_vert.glsl").c_str(), resolveAssetPath("shaders/ps14/sea_frag.glsl").c_str());
+  LogStep("sea program");
+  gSkyProg = LinkProgram(resolveAssetPath("shaders/ps14/sky_vert.glsl").c_str(), resolveAssetPath("shaders/ps14/sky_frag.glsl").c_str());
+  LogStep("sky program");
+  gHudProg = LinkProgram(resolveAssetPath("shaders/ps14/hud_vert.glsl").c_str(), resolveAssetPath("shaders/ps14/hud_frag.glsl").c_str());
+  LogStep("hud program");
+#ifdef ELECTROBENCH_VITA
+  if (!ProgramIsLinked(gSkyProg)) {
+    SCENE1_LOG("scene1: sky program rejected - using fallback");
+    gSkyProg = LinkProgram(resolveAssetPath("shaders/ps14/sky_vert.glsl").c_str(),
+                           resolveAssetPath("shaders/ps14/fallback_sky_frag.glsl").c_str());
+    LogStep("fallback sky program");
+  }
+  if (!ProgramIsLinked(gSeaProg)) {
+    SCENE1_LOG("scene1: sea program rejected - using fallback");
+    gSeaProg = LinkProgram(resolveAssetPath("shaders/ps14/sea_vert.glsl").c_str(),
+                           resolveAssetPath("shaders/ps14/fallback_sea_frag.glsl").c_str());
+    LogStep("fallback sea program");
+  }
+  if (!ProgramIsLinked(gSeaProg) || !ProgramIsLinked(gSkyProg) || !ProgramIsLinked(gHudProg)) {
+    SCENE1_LOG("scene1: no usable program set (sky=%d sea=%d hud=%d) - skipping the scene",
+               (int)ProgramIsLinked(gSkyProg), (int)ProgramIsLinked(gSeaProg),
+               (int)ProgramIsLinked(gHudProg));
+    return false;
+  }
+  SCENE1_LOG("scene1: setup %dx%d, %d cores for the worker threads, gl error 0x%04x, sky=%d sea=%d hud=%d",
+             gWindowWidth, gWindowHeight, jobs::CoreCount(), (unsigned)glGetError(),
+             (int)ProgramIsLinked(gSkyProg), (int)ProgramIsLinked(gSeaProg),
+             (int)ProgramIsLinked(gHudProg));
+#endif
+
   BuildSeaMesh();
+  LogStep("sea mesh");
   BuildDomeMesh();
+  LogStep("sky dome");
   BuildFontAtlas();
+  LogStep("font atlas");
 
   glGenVertexArrays(1, &gEmptyVao);
   glGenVertexArrays(1, &gHudVao);
@@ -775,30 +934,15 @@ static void Setup() {
     }
   });
   CreateEnvResources();
-
-  gSeaProg = LinkProgram(resolveAssetPath("shaders/ps14/sea_vert.glsl").c_str(), resolveAssetPath("shaders/ps14/sea_frag.glsl").c_str());
-  gSkyProg = LinkProgram(resolveAssetPath("shaders/ps14/sky_vert.glsl").c_str(), resolveAssetPath("shaders/ps14/sky_frag.glsl").c_str());
-  gHudProg = LinkProgram(resolveAssetPath("shaders/ps14/hud_vert.glsl").c_str(), resolveAssetPath("shaders/ps14/hud_frag.glsl").c_str());
-#ifdef ELECTROBENCH_VITA
-  if (!ProgramIsLinked(gSkyProg)) {
-    SCENE1_LOG("scene1: sky program rejected - using fallback");
-    gSkyProg = LinkProgram(resolveAssetPath("shaders/ps14/sky_vert.glsl").c_str(),
-                           resolveAssetPath("shaders/ps14/fallback_sky_frag.glsl").c_str());
-  }
-  if (!ProgramIsLinked(gSeaProg)) {
-    SCENE1_LOG("scene1: sea program rejected - using fallback");
-    gSeaProg = LinkProgram(resolveAssetPath("shaders/ps14/sea_vert.glsl").c_str(),
-                           resolveAssetPath("shaders/ps14/fallback_sea_frag.glsl").c_str());
-  }
-  SCENE1_LOG("scene1: setup %dx%d, %d cores for the worker threads, gl error 0x%04x, sky=%d sea=%d hud=%d",
-             gWindowWidth, gWindowHeight, jobs::CoreCount(), (unsigned)glGetError(),
-             (int)ProgramIsLinked(gSkyProg), (int)ProgramIsLinked(gSeaProg),
-             (int)ProgramIsLinked(gHudProg));
-#endif
+  LogStep("env resources");
   jobs::WaitAll();
   gRippleTex = UploadRippleTexture(ripplePx);
   gNoiseTex = UploadNoiseTexture(noisePx);
   gFoamTex = UploadFoamTexture(foamPx);
+  LogStep("textures uploaded");
+  std::vector<unsigned char>().swap(ripplePx);
+  std::vector<unsigned char>().swap(noisePx);
+  std::vector<unsigned char>().swap(foamPx);
 
   glEnable(GL_DEPTH_TEST);
   glDepthFunc(GL_LEQUAL);
@@ -819,6 +963,8 @@ static void Setup() {
   } else {
     SCENE1_LOG("scene1: HDR target unavailable - in-shader response curve");
   }
+  LogStep("setup done");
+  return true;
 }
 
 // -------------------------------------------------------------- render passes
@@ -832,6 +978,9 @@ static void DrawSea(const Mat4 &view, double timeSec, const Vec3 &eye) {
   glDepthMask(GL_TRUE);
   glUniformMatrix4fv(gSeaProg.loc("uViewProj"), 1, GL_FALSE, vp.data());
   glUniform1f(gSeaProg.loc("uTime"), (float)timeSec);
+  // v0.6's vertex band limit drops waves shorter than a few quads. The grid's
+  // cell size is a per-vertex attribute now: the Vita's grid is warped, so no
+  // single number describes it.
   glUniform1f(gSeaProg.loc("uHdrOut"), gPost.ready ? 1.0f : 0.0f);
   glUniform3f(gSeaProg.loc("uEyePos"), eye.x, eye.y, eye.z);
   glUniform3f(gSeaProg.loc("uSunDir"), gSunDir.x, gSunDir.y, gSunDir.z);
@@ -840,7 +989,7 @@ static void DrawSea(const Mat4 &view, double timeSec, const Vec3 &eye) {
 #ifdef ELECTROBENCH_VITA
   glUniform1f(gSeaProg.loc("uEnvCube"), 0.0f);
 #else
-  glUniform1f(gSeaProg.loc("uEnvCube"), 1.0f);
+  glUniform1f(gSeaProg.loc("uEnvCube"), gEnvCubeReady ? 1.0f : 0.0f);
 #endif
   glUniform3fv(gSeaProg.loc("uSkyZenith"), 1, kSkyZenith);
   glUniform3fv(gSeaProg.loc("uSkyMid"), 1, kSkyMid);
@@ -896,16 +1045,37 @@ static void RenderResults() {
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
   char big[96], timeLine[128], hint[96];
+  char frameLine[160], gpuLine[128];
   std::snprintf(big, sizeof(big), "SCORE : %.2f", gResultsScore);
   std::snprintf(timeLine, sizeof(timeLine), "Time : %.1fs   Average FPS : %.1f",
                 gResultsElapsed, gResultsFps);
   std::snprintf(hint, sizeof(hint), "%s score", gSceneName);
+  // The average alone hides the stutter: repeat the run's spread and what the
+  // GPU actually spent on a frame next to it.
+  std::snprintf(frameLine, sizeof(frameLine),
+                "1%% low %.1f FPS   p99 %.2f ms   p99.9 %.2f ms", gStats.LowFps(),
+                gStats.PercentileMs(0.99), gStats.PercentileMs(0.999));
+  if (gGpu.Samples() > 0)
+    std::snprintf(gpuLine, sizeof(gpuLine), "GPU %.2f ms average over %lld frames",
+                  gGpu.AverageMs(), gGpu.Samples());
+  else
+    std::snprintf(gpuLine, sizeof(gpuLine), "GPU timing unavailable on this driver");
 
   float cx = 0.5f * (float)gWindowWidth;
   float cy = 0.5f * (float)gWindowHeight;
   RenderText(cx - (float)std::strlen(big) * 8.0f * 2.0f, cy - 42.0f, big, 4.0f);
   RenderText(cx - (float)std::strlen(timeLine) * 8.0f, cy + 30.0f, timeLine);
   RenderText(cx - (float)std::strlen(hint) * 8.0f, cy + 64.0f, hint);
+  // Narrow windows (the Vita's 960 px) take a smaller face rather than running
+  // off the edge.
+  const float frameScale = std::min(
+      2.0f, ((float)gWindowWidth - 40.0f) / (8.0f * (float)std::strlen(frameLine)));
+  RenderText(cx - 4.0f * frameScale * (float)std::strlen(frameLine), cy + 98.0f,
+             frameLine, frameScale);
+  const float gpuScale = std::min(
+      2.0f, ((float)gWindowWidth - 40.0f) / (8.0f * (float)std::strlen(gpuLine)));
+  RenderText(cx - 4.0f * gpuScale * (float)std::strlen(gpuLine), cy + 132.0f,
+             gpuLine, gpuScale);
 }
 
 static void WriteScreenshotPPM(const char *path);
@@ -952,9 +1122,33 @@ static void RenderScene() {
 
   float aspect = (float)gWindowWidth / (float)gWindowHeight;
   Mat4Perspective(gProj, 45.0f, aspect, 0.5f, 6000.0f); 
+  // The probe re-renders the whole sky into six cube faces. Doing that on every
+  // frame cost more than the frame the player sees and made a phone GPU drop
+  // the context; the cloud drift over a quarter of a second is invisible in a
+  // water reflection, so refresh on a clock instead (and after a resize).
+  static bool gEnvMapDrawn = false;
+  static double gEnvMapTime = 0.0;
+  static int gEnvMapW = 0, gEnvMapH = 0;
+  // ---- per-frame timing: CPU frame time and, where the driver has it, the
+  // GPU time actually spent inside this frame's passes ----
+  static double gLastFrameTime = -1.0;
+  if (gLastFrameTime < 0.0) gLastFrameTime = now;
+  gStats.Add(now - gLastFrameTime);
+  gLastFrameTime = now;
+  gGpu.Init();
+  gGpu.Begin();
+
+  SCENE1_PHASE("env probe");
   Mat4 envProj;
   Mat4Perspective(envProj, 90.0f, 1.0f, 0.1f, 20.0f);
-  UpdateEnvMap(envProj);
+  if (!gEnvMapDrawn || gEnvMapW != gWindowWidth || gEnvMapH != gWindowHeight ||
+      t - gEnvMapTime >= 0.25) {
+    UpdateEnvMap(envProj);
+    gEnvMapDrawn = true;
+    gEnvMapTime = t;
+    gEnvMapW = gWindowWidth;
+    gEnvMapH = gWindowHeight;
+  }
   DumpEnvFacesOnce();
 
   // ---- pass 2: the HDR camera target (default framebuffer if unavailable) ----
@@ -962,10 +1156,16 @@ static void RenderScene() {
   glViewport(0, 0, gWindowWidth, gWindowHeight);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
+  SCENE1_PHASE("sky pass");
   DrawSkyScreen(view, eye);
+  SCENE1_PHASE("sea pass");
   DrawSea(view, gSceneTime, eye);
+  SCENE1_PHASE("post pass");
   if (hdr) postproc::End(gPost, gPostSettings, t);
+  SCENE1_PHASE("hud pass");
   RenderHUD();
+  gGpu.End();
+  gGpu.Collect();
 
     if (gScreenshotPath && gNextShot < gShotTimes.size() &&
         now - gStartTime >= (double)gShotTimes[gNextShot]) {
@@ -985,6 +1185,7 @@ static void RenderScene() {
       }
     }
 
+    SCENE1_PHASE("present");
     SDL_GL_SwapWindow(gWindow);
 
   // ---- fps + benchmark timer ----
@@ -995,6 +1196,14 @@ static void RenderScene() {
     gFps = (int)std::lround(gFrameAccum / dt);
     SCENE1_LOG("scene1: t=%.1f fps=%d frames=%lld",
                now - gStartTime, gFps, (long long)gFrame);
+    {
+      char stats[256];
+      gStats.Format(stats, sizeof(stats), "scene 1");
+      SCENE1_LOG("scene1: %s", stats);
+    }
+    if (gGpu.Samples() > 0)
+      SCENE1_LOG("scene1: gpu %.2f ms last, %.2f ms mean over %lld frames",
+                 gGpu.LastMs(), gGpu.AverageMs(), gGpu.Samples());
     double inst = gFrameAccum / dt;
     gSmoothFps = gSmoothFps > 0.0 ? gSmoothFps * 0.8 + inst * 0.2 : inst;
     gFrameAccum = 0;
@@ -1010,6 +1219,17 @@ static void RenderScene() {
     std::printf("Benchmark Results - Time : %.1fs, Average FPS : %.1f, Score : %.2f\n",
                 elapsed, fps, score);
     std::fflush(stdout);
+    gStats.Print("scene 1");
+    {
+      char stats[256];
+      gStats.Format(stats, sizeof(stats), "scene 1");
+      SCENE1_LOG("%s", stats);
+      if (gGpu.Samples() > 0)
+        SCENE1_LOG("scene1: gpu %.2f ms mean over %lld frames",
+                   gGpu.AverageMs(), gGpu.Samples());
+      else
+        SCENE1_LOG("scene1: gpu timing unavailable on this driver");
+    }
     gFusedTideScore = score; 
     gResultsElapsed = elapsed;
     gResultsFps = fps;
@@ -1165,7 +1385,14 @@ int RunOceanScene(bool *gaveUpOut) {
 
   std::printf("Renderer: %s | %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
 
-  Setup();
+  if (!Setup()) {
+    SCENE1_LOG("scene1: setup incomplete - scene skipped");
+    SDL_GL_DeleteContext(gContext);
+    SDL_DestroyWindow(gWindow);
+    SDL_Quit();
+    if (gaveUpOut) *gaveUpOut = true;
+    return 1;
+  }
 
   gStartTime = NowSeconds();
   gFpsTimer = gStartTime;

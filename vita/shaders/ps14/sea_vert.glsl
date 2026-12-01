@@ -1,64 +1,73 @@
-// GENERATED from shaders/ps14/sea_vert.glsl by vitaport/tools/make_vita_shaders.py -- do not edit.
-// GLSL 1.00-style rewrite for vitaGL/SceShaccCg (see that script's RULES); the
-// math is identical to the desktop shader except for the documented rewrites.
+// Hand-ported from ElectroBench v0.6 shaders/ps14/sea_vert.glsl for vitaGL /
+// SceShaccCg (GLSL ES 1.00, shared by the Vita and Android GLES builds).
+//
+// The displacement is the SAME sum of waves the fragment shader differentiates
+// analytically, band-limited in two ways so the drawn surface and its normals
+// agree: distance (a wave below a few pixels fades out) and grid (a wave shorter
+// than a few quads cannot be displaced and survives only in the fragment normal).
+//
+// ES 1.00 rewrites, and only these:
+//   * in/layout -> attribute, out -> varying, version 100 + precision;
+//   * uEyePos / vDist added: v0.6 needs the per-vertex distance for the band
+//     limit, which the v0.3 port computed nowhere. aCell carries the grid's own
+//     cell size per vertex, because the Vita's grid is warped and a uniform cell
+//     size would band-limit the near water against the far grid's spacing.
+// The math is v0.6's, unchanged.
 #version 100
-// Re-seeded from the v0.3 release (tag v0.3: shaders/ps14/sea_vert.glsl) and
-// re-ported through the same rewrites. The only deltas beyond the mechanical
-// rewrite are the shared-tree fixes the ports need on ES 3.0 linkers, noted
-// inline below and in sea_frag.glsl.
-// Vertex shader for the sea surface (shared wave equation with the fragment
-// shader). The grid is displaced on the GPU by a sum of sine waves shaped to
-// break into crests (the classic cheap stand-in for Gerstner waves used by
-// 2001-era demos).
+precision highp float;
 
-attribute vec2 aXZ; // world-space XZ position of the grid node
-attribute vec2 aUV; // large-scale water UV
+attribute vec2 aXZ;   // world-space XZ position of the grid node
+attribute float aCell; // world size of this node's own quad (m)
 
 uniform mat4 uViewProj;
-uniform float uTime;
+// highp on both stages: these are shared with the fragment shader, whose float
+// default is highp here, and an ES 3.0 linker rejects mismatched precision.
+uniform highp float uTime;
+uniform highp vec3 uEyePos;
 
-// highp explicitly because this varying carries a *world* position across the
-// 4096-unit sea patch (+/-2048). The fragment stage reads it at its own
-// default mediump, which cannot hold those coordinates (mediump tops out at
-// 16384): the far half of the patch collapsed and painted the near-black band
-// between sea and sky that the README records. Declared highp on both sides
-// the stages agree explicitly, which is also what the ES 3.0 linker checks
-// (mismatching precision on a shared varying/uniform fails the link). A
-// vertex float already defaults to highp; this only makes it explicit.
+
 varying highp vec3 vWorld;
-// highp on both sides: the fragment stage multiplies this by 190 for the
-// sparkle-chaos tile, and at mediump (fp16) the interpolation step alone is a
-// visible fraction of a texel.
 varying highp vec2 vUV;
+varying highp float vDist;
 
-// NOTE: this is the DISPLACEMENT field. It is intentionally NOT identical to
-// the fragment shader's normal field (see sea_frag.glsl): crests here are
-// SHARPENED into choppy banks (smoothstep skew + a long swell passing under
-// everything) while the fragment shader keeps smooth normals for its analytic
-// lighting so the surface never faceting-alarms. If you retune one, check the
-// other still agrees on scale/speed of each component.
-float waveHeight(vec2 p, float t) {
+const float kWavePixelAngle = 0.0018; // radians per pixel at the reference FOV
+
+// Resolvability of a component of wavenumber k (rad/m) at this distance.
+float bandFade(float k, float dist) {
+    float lambda = 6.2831853 / k;
+    float pixelFade = smoothstep(1.5, 4.0, lambda / max(dist * kWavePixelAngle, 1e-3));
+    float gridFade = smoothstep(2.2, 4.2, lambda / max(aCell, 1e-3));
+    return pixelFade * gridFade;
+}
+
+float waveHeight(vec2 p, float t, float dist) {
     float h = 0.0;
-    // big rolling swell passing under everything (visible banks, not lines)
+    float f;
+
+    // Long swell passing under everything: always resolved, no fade needed.
     h += sin(dot(p, vec2(0.52, 0.30)) * 0.045 + t * 0.42) * 2.10;
     h += sin(dot(p, vec2(0.10, -0.49)) * 0.075 + t * 0.55) * 1.30;
-    // primary chop, crest-skewed via smoothstep
+
+    // Crest-sharpened chop. Monotonic like the fragment's gradient: no
+    // saturated flat top, which used to turn every crest into a mirror plate.
+    f = bandFade(0.170, dist);
     float c1 = sin(dot(p, vec2(0.98, 0.20)) * 0.170 + t * 1.30);
-    h += smoothstep(-0.35, 1.0, c1) * 1.75 - 0.45;
+    h += 1.45 * f * (c1 + 0.16 * c1 * abs(c1));
+
+    f = bandFade(0.240, dist);
     float c2 = sin(dot(p, vec2(-0.64, 0.77)) * 0.240 + t * 1.60);
-    h += smoothstep(-0.35, 1.0, c2) * 1.05 - 0.28;
-    // fast secondary chop stays a plain sine
-    h += sin(dot(p, vec2(0.36, -0.93)) * 0.380 + t * 2.10) * 0.55;
-    h += sin(dot(p, vec2(-0.91, -0.42)) * 0.540 + t * 2.70) * 0.34;
-    h += sin(dot(p, vec2(0.59, 0.81)) * 0.860 + t * 3.40) * 0.20;
-    h += sin(dot(p, vec2(-0.20, 0.98)) * 1.450 + t * 4.40) * 0.11;
+    h += 0.85 * f * (c2 + 0.16 * c2 * abs(c2));
+
+    h += sin(dot(p, vec2(0.36, -0.93)) * 0.380 + t * 2.10) * 0.55 * bandFade(0.380, dist);
+    h += sin(dot(p, vec2(-0.91, -0.42)) * 0.540 + t * 2.70) * 0.34 * bandFade(0.540, dist);
+    h += sin(dot(p, vec2(0.71, -0.70)) * 0.620 + t * 2.95) * 0.28 * bandFade(0.620, dist);
     return h;
 }
 
 void main() {
-    vec2 xz = aXZ; // the patch is static; the camera orbits its centre
-    vec3 pos = vec3(xz.x, waveHeight(xz, uTime), xz.y);
+    vDist = length(aXZ - uEyePos.xz);
+    vec3 pos = vec3(aXZ.x, waveHeight(aXZ, uTime, vDist), aXZ.y);
     vWorld = pos;
-    vUV = aXZ / 4096.0; // world-anchored water UVs so waves/foam do not swim
+    vUV = aXZ / 4096.0; // world-anchored UVs so ripples do not swim with the mesh
     gl_Position = uViewProj * vec4(pos, 1.0);
 }

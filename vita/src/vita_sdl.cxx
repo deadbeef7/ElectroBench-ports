@@ -4,6 +4,7 @@
 #include <SDL2/SDL.h>
 
 #include <vitaGL.h>
+#include <vitashark.h>
 
 #include <psp2/ctrl.h>
 #include <psp2/io/fcntl.h>
@@ -24,6 +25,11 @@ static void PortTrace(const char *fmt, ...) {
   std::vsnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
   VitaLog("%s", buf);
+}
+// SceShaccCg's diagnostics only arrive through this callback; without it a
+// rejected shader is just a NULL program (and a data abort in glLinkProgram).
+static void SharkLog(const char *msg, shark_log_level level, int line) {
+  PortTrace("[shark %d] %s (line %d)", (int)level, msg, line);
 }
 void PortShotTrace(const char *fmt, ...) {
   char buf[384];
@@ -170,6 +176,25 @@ SDL_GLContext SDL_GL_CreateContext(SDL_Window *window) {
     sceKernelGetFreeMemorySize(&mem);
     PortTrace("vgl init attempt: msaa=%d free user=%u cdram=%u phycont=%u",
               (int)msaa, mem.size_user, mem.size_cdram, mem.size_phycont);
+    // Every shader vitaGL compiles goes through the runtime compiler, which
+    // needs libshacccg.suprx. When it is missing, compilation returns NULL and
+    // glLinkProgram data-aborts inside sceGxm, so report both up front.
+    auto fileExists = [](const char *path) {
+      const SceUID f = sceIoOpen(path, SCE_O_RDONLY, 0);
+      if (f < 0) return 0;
+      sceIoClose(f);
+      return 1;
+    };
+    PortTrace("libshacccg: ur0:data/external=%d ur0:/data=%d",
+              fileExists("ur0:data/external/libshacccg.suprx"),
+              fileExists("ur0:/data/libshacccg.suprx"));
+    shark_install_log_cb(SharkLog);
+    // POSTPONED (vitaGL's default) compiles inside glLinkProgram, where a
+    // rejected shader aborts inside sceGxm before the app can see the error.
+    // SHADER_PAIR compiles in glCompileShader, which is exactly the pairing
+    // this port uses, so compile status and the SceShaccCg log are usable.
+    vglSetSemanticBindingMode(VGL_MODE_SHADER_PAIR);
+    PortTrace("shader mode: VGL_MODE_SHADER_PAIR");
     vglUseCachedMem(GL_TRUE);
     struct InitStep {
       const char *name;
@@ -202,8 +227,41 @@ SDL_GLContext SDL_GL_CreateContext(SDL_Window *window) {
       PortTrace("vgl init gave up (all ladder entries failed)");
       return nullptr;
     }
-    PortTrace("vgl init ok via %s", used);
+    PortTrace("vgl init ok via %s (ram %u/%u KB, vram %u/%u KB)", used,
+              (unsigned)(vglMemFree(VGL_MEM_RAM) >> 10),
+              (unsigned)(vglMemTotal(VGL_MEM_RAM) >> 10),
+              (unsigned)(vglMemFree(VGL_MEM_VRAM) >> 10),
+              (unsigned)(vglMemTotal(VGL_MEM_VRAM) >> 10));
     gGlReady = true;
+    // Probe the runtime compiler with the same #version 100 preamble the scene
+    // shaders use, in both stages. A bare source would compile even on a
+    // translator that cannot take the preamble, which would blame libshacccg
+    // for what is really a shader problem.
+    const char *probeVert =
+        "#version 100\n"
+        "precision highp float;\n"
+        "attribute vec3 aPos;\n"
+        "void main() { gl_Position = vec4(aPos, 1.0); }\n";
+    const char *probeFrag =
+        "#version 100\n"
+        "precision mediump float;\n"
+        "void main() { gl_FragColor = vec4(1.0); }\n";
+    GLint probeVertOk = 0, probeFragOk = 0;
+    char probeVertLog[192] = {0}, probeFragLog[192] = {0};
+    GLuint probeV = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(probeV, 1, &probeVert, nullptr);
+    glCompileShader(probeV);
+    glGetShaderiv(probeV, GL_COMPILE_STATUS, &probeVertOk);
+    glGetShaderInfoLog(probeV, sizeof(probeVertLog), nullptr, probeVertLog);
+    GLuint probeF = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(probeF, 1, &probeFrag, nullptr);
+    glCompileShader(probeF);
+    glGetShaderiv(probeF, GL_COMPILE_STATUS, &probeFragOk);
+    glGetShaderInfoLog(probeF, sizeof(probeFragLog), nullptr, probeFragLog);
+    PortTrace("shader compiler probe (#version 100): vert=%d %s frag=%d %s",
+              (int)probeVertOk, probeVertLog, (int)probeFragOk, probeFragLog);
+    glDeleteShader(probeV);
+    glDeleteShader(probeF);
   }
   return (SDL_GLContext)(void *)&gWindow;
 }
